@@ -1,0 +1,133 @@
+namespace blood_vrm
+
+// Demo: renders a VRM model through the blood_vrm library only.
+// Usage: blood-vrm-demo MODEL.vrm [FRAMES]  (raw RGB24 1080x1920 to stdout)
+
+pub const W: u64 = 1080
+pub const H: u64 = 1920
+pub const FONT_CHARS: str = "ABCDEGHILNORSTVY.0123489- 567M"
+pub const FONT_DATA: str = ".###.#...##...#######...##...##...#####.#...##...#####.#...##...#####..###.#...##....#....#....#...#.###.####.#...##...##...##...##...#####.######....#....####.#....#....#####.###.#...##....#.####...##...#.###.#...##...##...#######...##...##...######..#....#....#....#....#..######....#....#....#....#....#....######...###..##.#.##..###...##...##...#.###.#...##...##...##...##...#.###.####.#...##...#####.#.#..#..#.#...#.#####....#.....###.....#....#####.#####..#....#....#....#....#....#..#...##...##...##...##...#.#.#...#..#...##...#.#.#...#....#....#....#............................##...##...###.#..###.#.###..##...##...#.###...#...##....#....#....#....#..#####.###.#...#....#...#...#...#...#########.....#....#.###.....#....#####....#...##..#.#.#..#.#####...#....#..###.#...##...#.###.#...##...#.###..###.#...##...#.####....#....#.###................#####..................................................######....####.....#....##...#.###..###.#....#....####.#...##...#.###.#####....#...#...#....#....#....#..#...###.###.#.##.#.##...##...##...#"
+
+pub fn set_px(mut frame: Vec<u8>, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    let width = if frame.len() > W * H * 3 { W * 2 } else { W }
+    if x >= 0 && x < width.to_i64() && y >= 0 && (y.to_u64() * width + x.to_u64()) * 3 + 2 < frame.len() {
+        let i = (y.to_u64() * width + x.to_u64()) * 3
+        frame[i] = r
+        frame[i + 1] = g
+        frame[i + 2] = b
+    }
+}
+
+pub fn fill_rect(mut frame: Vec<u8>, x0: i64, y0: i64, w: i64, h: i64, r: u8, g: u8, b: u8) {
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            set_px(mut frame, x0 + xx.to_i64(), y0 + yy.to_i64(), r, g, b)
+        }
+    }
+}
+
+pub fn draw_text(mut frame: Vec<u8>, text: str, cx: i64, y0: i64, scale: i64, r: u8, g: u8, b: u8) {
+    let n = text.len().to_i64()
+    let total_w = n * 6 * scale - scale
+    let x_start = cx - total_w / 2
+    for ci in 0..text.len() {
+        let c = text.byte(ci)
+        let gi: i64 = -1
+        for k in 0..FONT_CHARS.len() {
+            if FONT_CHARS.byte(k) == c {
+                gi = k.to_i64()
+            }
+        }
+        if gi >= 0 {
+            for row in 0..7u64 {
+                for col in 0..5u64 {
+                    let at = gi.to_u64() * 35 + row * 5 + col
+                    if FONT_DATA.byte(at) == 35 {
+                        let px = x_start + ci.to_i64() * 6 * scale + col.to_i64() * scale
+                        let py = y0 + row.to_i64() * scale
+                        fill_rect(mut frame, px, py, scale, scale, r, g, b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn make_bg(ss: u64) -> Vec<u8> {
+    let W = W * ss
+    let H = H * ss
+    let frame = Vec.filled(W * H * 3, 0)
+    for y in 0..H {
+        let t = y.to_f64() / H.to_f64()
+        for x in 0..W {
+            let dx = (x.to_f64() - 540.0 * ss.to_f64()) / (720.0 * ss.to_f64())
+            let dy = (y.to_f64() - 980.0 * ss.to_f64()) / (1100.0 * ss.to_f64())
+            let glow = clamp01(1.0 - (dx * dx + dy * dy))
+            let i = (y * W + x) * 3
+            frame[i] = shade_byte(34.0 + 52.0 * (1.0 - t) + 58.0 * glow, 1.0)
+            frame[i + 1] = shade_byte(16.0 + 24.0 * (1.0 - t) + 18.0 * glow, 1.0)
+            frame[i + 2] = shade_byte(24.0 + 30.0 * (1.0 - t) + 26.0 * glow, 1.0)
+        }
+    }
+    frame
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.compress.deflate.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0].clone() } else { "../vrm-girl-test/models/AvatarSample_A.vrm" }
+        let frames = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 240 } else { 240 }
+        let ss = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 2 } else { 2 }
+        let start = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+        let total = if args.len() > 4 { std.num.parse_u64(args[4]) ?? frames } else { frames }
+        let data = std.sys.Fs.read(path)?
+        let model = load_model(data)?
+        let posed = skin_model(model, arms_down_pose())
+        std.sys.Stdio.eprintln("blood-vrm lib: ${model.verts.len()} verts, ${model.tris.len()} tris, ${model.mats.len()} materials, ${model.texs.len()} textures, ${frames} frames")
+        let bg = make_bg(ss)
+        let sf = ss.to_f64()
+        let si = ss.to_i64()
+        for f in start..start + frames {
+            let t = if total > 1 { f.to_f64() / (total - 1).to_f64() } else { 0.5 }
+            let canvas = canvas_new(W * ss, H * ss, 0, 0, 0)
+            canvas.rgb = bg.clone()
+            let ring_r = (430.0 + 14.0 * std.f64.sin(t * 12.566)) * sf
+            for s in 0..720u64 {
+                let a = s.to_f64() / 720.0 * 6.2831853
+                let px = 540.0 * sf + std.f64.cos(a) * ring_r
+                let py = 1060.0 * sf + std.f64.sin(a) * ring_r * 1.05
+                fill_rect(mut canvas.rgb, px.to_i64() - 3 * si, py.to_i64() - 3 * si, 7 * si, 7 * si, 150, 28, 40)
+            }
+            for s in 0..90u64 {
+                let seed = s.to_f64() * 37.73
+                let px = (60.0 + std.f64.rem_euclid(std.f64.sin(seed) * 43758.5453, 1.0) * 960.0) * sf
+                let rise = (t * 700.0 + s.to_f64() * 61.0) % 1500.0
+                let py = (1750.0 - rise) * sf
+                let tw = 0.5 + 0.5 * std.f64.sin(t * 25.0 + seed)
+                fill_rect(mut canvas.rgb, px.to_i64(), py.to_i64(), 4 * si, 4 * si, shade_byte(255.0, tw), shade_byte(120.0, tw), shade_byte(130.0, tw))
+            }
+            let cam = Camera {
+                cx: 540.0 * sf,
+                cy: 1640.0 * sf,
+                scale: 730.0 * sf,
+                angle: 3.14159 - 0.62 + 1.24 * smoothstep(t),
+                bob: std.f64.sin(t * 12.566) * 10.0 * sf,
+                shade_strength: 0.38,
+                warm: 0.8,
+            }
+            draw_model(mut canvas, model, posed, cam)
+            let a1 = smoothstep(t / 0.14)
+            if a1 > 0.02 { draw_text(mut canvas.rgb, "THIS VIDEO", 540 * si, 130 * si, 10 * si, shade_byte(255.0, a1), shade_byte(244.0, a1), shade_byte(238.0, a1)) }
+            let a2 = smoothstep((t - 0.14) / 0.14)
+            if a2 > 0.02 { draw_text(mut canvas.rgb, "IS DONE BY", 540 * si, 225 * si, 10 * si, shade_byte(255.0, a2), shade_byte(244.0, a2), shade_byte(238.0, a2)) }
+            let a3 = smoothstep((t - 0.30) / 0.16)
+            if a3 > 0.02 { draw_text(mut canvas.rgb, "BLOOD", 540 * si, 330 * si, 18 * si, shade_byte(255.0, a3), shade_byte(45.0, a3), shade_byte(62.0, a3)) }
+            let a4 = smoothstep((t - 0.55) / 0.16)
+            if a4 > 0.02 { draw_text(mut canvas.rgb, "LITERALLY..", 540 * si, 1725 * si, 11 * si, shade_byte(255.0, a4), shade_byte(244.0, a4), shade_byte(238.0, a4)) }
+            let a5 = smoothstep((t - 0.72) / 0.16)
+            if a5 > 0.02 { draw_text(mut canvas.rgb, "BLOOD VRM LIBRARY", 540 * si, 1835 * si, 5 * si, shade_byte(255.0, a5), shade_byte(170.0, a5), shade_byte(175.0, a5)) }
+            std.sys.Stdio.write_out(canvas.rgb)?
+        }
+        std.sys.Stdio.eprintln("blood-vrm lib: done")
+    }
+}

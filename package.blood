@@ -1,0 +1,5 @@
+Package {
+    name: "blood_vrm"
+    version: "0.1.0"
+    entry: "blood_vrm.main"
+}

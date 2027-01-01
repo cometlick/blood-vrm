@@ -1,0 +1,191 @@
+namespace blood_vrm
+
+// Software rasterizer: perspective-correct UVs, texture sampling,
+// alpha cutout + blend pass, depth buffer, soft MToon-ish shading.
+
+pub struct Canvas {
+    pub w: u64,
+    pub h: u64,
+    pub rgb: Vec<u8>,
+    pub depth: Vec<f64>,
+}
+
+@derive(Copy)
+pub struct Camera {
+    pub cx: f64,
+    pub cy: f64,
+    pub scale: f64,
+    pub angle: f64,
+    pub bob: f64,
+    pub shade_strength: f64,
+    pub warm: f64,
+}
+
+pub fn canvas_new(w: u64, h: u64, r: u8, g: u8, b: u8) -> Canvas {
+    let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
+    for i in 0..w * h {
+        rgb[i * 3] = r
+        rgb[i * 3 + 1] = g
+        rgb[i * 3 + 2] = b
+    }
+    Canvas { w, h, rgb, depth: Vec.filled(w * h, -999.0) }
+}
+
+pub fn shade_byte(v: f64, f: f64) -> u8 {
+    let x = v * f
+    if x > 255.0 { 255 } else if x < 0.0 { 0 } else { x.to_u8() }
+}
+
+pub fn draw_model(mut canvas: Canvas, model: Model, verts: Vec<Vertex>, cam: Camera) {
+    let nv = verts.len()
+    let ca = std.f64.cos(cam.angle)
+    let sa = std.f64.sin(cam.angle)
+    let sx: Vec<f64> = Vec.filled(nv, 0.0)
+    let sy: Vec<f64> = Vec.filled(nv, 0.0)
+    let rzv: Vec<f64> = Vec.filled(nv, 0.0)
+    let pwv: Vec<f64> = Vec.filled(nv, 0.0)
+    let lnx: Vec<f64> = Vec.filled(nv, 0.0)
+    let lny: Vec<f64> = Vec.filled(nv, 0.0)
+    let lnz: Vec<f64> = Vec.filled(nv, 0.0)
+    for vi in 0..nv {
+        let v = verts[vi]
+        let rx = v.x * ca - v.z * sa
+        let rz = v.x * sa + v.z * ca
+        let persp = 1.0 / (1.0 + rz * 0.16)
+        sx[vi] = cam.cx + rx * cam.scale * persp
+        sy[vi] = cam.cy - v.y * cam.scale * persp + cam.bob
+        rzv[vi] = rz
+        pwv[vi] = persp
+        lnx[vi] = v.nx * ca - v.nz * sa
+        lny[vi] = v.ny
+        lnz[vi] = v.nx * sa + v.nz * ca
+    }
+    // Pass 0: opaque + mask. Pass 1: blend, far to near.
+    for pass in 0..2u64 {
+        let order: Vec<u64> = []
+        for ti in 0..model.tris.len() {
+            let mode = model.mats[model.tris[ti].mat].alpha_mode
+            if (pass == 0 && mode != 2) || (pass == 1 && mode == 2) {
+                order.push(ti)
+            }
+        }
+        if pass == 1 {
+            // Insertion sort by average depth ascending (far first).
+            for i in 1..order.len() {
+                let key = order[i]
+                let ktr = model.tris[key]
+                let kz = rzv[ktr.a] + rzv[ktr.b] + rzv[ktr.c]
+                let j = i
+                while j > 0 {
+                    let ptr = model.tris[order[j - 1]]
+                    let pz = rzv[ptr.a] + rzv[ptr.b] + rzv[ptr.c]
+                    if pz <= kz {
+                        break
+                    }
+                    order[j] = order[j - 1]
+                    j = j - 1
+                }
+                order[j] = key
+            }
+        }
+        for oi in 0..order.len() {
+            let tr = model.tris[order[oi]]
+            let mat = model.mats[tr.mat]
+            let x0 = sx[tr.a]
+            let y0 = sy[tr.a]
+            let x1 = sx[tr.b]
+            let y1 = sy[tr.b]
+            let x2 = sx[tr.c]
+            let y2 = sy[tr.c]
+            let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if denom > 0.001 || denom < -0.001 {
+                let minx = std.f64.min(x0, std.f64.min(x1, x2))
+                let maxx = std.f64.max(x0, std.f64.max(x1, x2))
+                let miny = std.f64.min(y0, std.f64.min(y1, y2))
+                let maxy = std.f64.max(y0, std.f64.max(y1, y2))
+                let ix0 = if minx < 0.0 { 0 } else { minx.to_i64() }
+                let iy0 = if miny < 0.0 { 0 } else { miny.to_i64() }
+                let ix1 = if maxx > (canvas.w - 1).to_f64() { (canvas.w - 1).to_i64() } else { maxx.to_i64() }
+                let iy1 = if maxy > (canvas.h - 1).to_f64() { (canvas.h - 1).to_i64() } else { maxy.to_i64() }
+                if ix1 >= ix0 && iy1 >= iy0 {
+                    let va = verts[tr.a]
+                    let vb = verts[tr.b]
+                    let vc = verts[tr.c]
+                    // Flat normal for backface + shading fallback.
+                    let e1x = sx[tr.b] - sx[tr.a]
+                    let e1y = sy[tr.b] - sy[tr.a]
+                    let e2x = sx[tr.c] - sx[tr.a]
+                    let e2y = sy[tr.c] - sy[tr.a]
+                    let area2 = e1x * e2y - e1y * e2x
+                    let _ = area2
+                    for py in iy0.to_u64()..iy1.to_u64() + 1 {
+                        for px in ix0.to_u64()..ix1.to_u64() + 1 {
+                            let fx = px.to_f64() + 0.5
+                            let fy = py.to_f64() + 0.5
+                            let w0 = ((y1 - y2) * (fx - x2) + (x2 - x1) * (fy - y2)) / denom
+                            let w1 = ((y2 - y0) * (fx - x2) + (x0 - x2) * (fy - y2)) / denom
+                            let w2 = 1.0 - w0 - w1
+                            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                let rz = w0 * rzv[tr.a] + w1 * rzv[tr.b] + w2 * rzv[tr.c]
+                                let di = py * canvas.w + px
+                                if rz > canvas.depth[di] - 0.0005 {
+                                    let pw = w0 * pwv[tr.a] + w1 * pwv[tr.b] + w2 * pwv[tr.c]
+                                    let u = (w0 * va.u * pwv[tr.a] + w1 * vb.u * pwv[tr.b] + w2 * vc.u * pwv[tr.c]) / pw
+                                    let v = (w0 * va.v * pwv[tr.a] + w1 * vb.v * pwv[tr.b] + w2 * vc.v * pwv[tr.c]) / pw
+                                    let cr: f64 = 255.0
+                                    let cg: f64 = 255.0
+                                    let cb: f64 = 255.0
+                                    let alpha: f64 = 1.0
+                                    if mat.tex >= 0 {
+                                        let s = sample_tex(model.texs[mat.tex.to_u64()], u, v)
+                                        cr = s.0
+                                        cg = s.1
+                                        cb = s.2
+                                        alpha = s.3 / 255.0
+                                    }
+                                    alpha = alpha * mat.a
+                                    let cut = if mat.alpha_mode == 1 { mat.cutoff } else { 0.004 }
+                                    if alpha >= cut {
+                                        let nx = w0 * lnx[tr.a] + w1 * lnx[tr.b] + w2 * lnx[tr.c]
+                                        let ny = w0 * lny[tr.a] + w1 * lny[tr.b] + w2 * lny[tr.c]
+                                        let nz = w0 * lnz[tr.a] + w1 * lnz[tr.b] + w2 * lnz[tr.c]
+                                        let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                                        let dot = if nl > 0.000001 {
+                                            (nx * -0.30 + ny * 0.42 + nz * 0.86) / nl
+                                        } else {
+                                            0.5
+                                        }
+                                        let lit = smoothstep((dot + 0.25) / 0.85)
+                                        let shade = 1.0 - cam.shade_strength + cam.shade_strength * (0.72 + 0.28 * lit)
+                                        let pr = shade_byte(cr * mat.r * (1.0 + cam.warm * 0.04), shade)
+                                        let pg = shade_byte(cg * mat.g * (1.0 - cam.warm * 0.02), shade)
+                                        let pb = shade_byte(cb * mat.b * (1.0 - cam.warm * 0.09), shade)
+                                        let ci = di * 3
+                                        if mat.alpha_mode == 2 {
+                                            let ia = 1.0 - alpha
+                                            canvas.rgb[ci] = shade_byte(pr.to_f64() * alpha + canvas.rgb[ci].to_f64() * ia, 1.0)
+                                            canvas.rgb[ci + 1] = shade_byte(pg.to_f64() * alpha + canvas.rgb[ci + 1].to_f64() * ia, 1.0)
+                                            canvas.rgb[ci + 2] = shade_byte(pb.to_f64() * alpha + canvas.rgb[ci + 2].to_f64() * ia, 1.0)
+                                        } else {
+                                            canvas.rgb[ci] = pr
+                                            canvas.rgb[ci + 1] = pg
+                                            canvas.rgb[ci + 2] = pb
+                                            canvas.depth[di] = rz
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "canvas clears" {
+    let c = canvas_new(4, 3, 10, 20, 30)
+    assert c.rgb.len() == 36
+    assert c.rgb[0] == 10
+    assert c.depth[0] < -100.0
+}
