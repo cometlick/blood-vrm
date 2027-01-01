@@ -1,5 +1,5 @@
 # blood_vrm — VRM library for the Blood language
-
+![blood_vrm preview](preview.png)
 A reusable Blood package that loads VRM/GLB models and renders them with a
 software rasterizer. No GPU, no external packages — PNG decoding is ours,
 inflate comes from `std.compress.deflate`.
